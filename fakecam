@@ -1,0 +1,408 @@
+#!/usr/bin/env bash
+# fakecam — відео (TikTok / YouTube / файл) як віртуальна камера + віртуальний мікрофон.
+# Linux, PulseAudio або PipeWire. https://github.com/Volod3/fake-cam
+set -u
+
+VERSION="1.1.0"
+RAW_URL="https://raw.githubusercontent.com/Volod3/fake-cam/main/fakecam"
+CARD_LABEL="Fake Cam"
+MIC_NAME="FakeMic"
+
+RUN_DIR="${XDG_RUNTIME_DIR:-/tmp}"
+{ [ -d "$RUN_DIR" ] && [ -w "$RUN_DIR" ]; } || RUN_DIR="/tmp"
+FIFO="$RUN_DIR/fakecam-mic.fifo"
+PIDFILE="$RUN_DIR/fakecam.pid"
+CACHE_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/fakecam"
+LOG="$CACHE_DIR/fakecam.log"
+mkdir -p "$CACHE_DIR"
+
+# --- значення за замовчуванням ---
+BASS=10          # бас у мікрофон, dB
+GAIN=8           # підсилення (як повзунок гучності >100% у Plasma): 1 = без змін
+LOCAL_VOL=30     # гучність у твоїх навушниках, %; 0 = не чути
+LOCAL_BASS=10    # бас у навушниках, dB
+FLIP=1           # дзеркальне відображення картинки
+RES="1280x720"
+FPS=30
+REFRESH=0
+ACTION="run"
+
+PIDS=()
+KEEP_PID=""
+PREV_SOURCE=""
+TEMP_OWNED=0
+CAM=""
+VIDEO=""
+HAS_AUDIO=0
+DEAD_WARNED=0
+
+if [ -t 1 ]; then R=$'\e[31m'; G=$'\e[32m'; Y=$'\e[33m'; B=$'\e[1m'; N=$'\e[0m'; else R=""; G=""; Y=""; B=""; N=""; fi
+info() { printf '%s\n' "$*"; }
+ok()   { printf '%s✔%s %s\n' "$G" "$N" "$*"; }
+warn() { printf '%s⚠%s %s\n' "$Y" "$N" "$*" >&2; }
+die()  { printf '%s✖%s %s\n' "$R" "$N" "$*" >&2; exit 1; }
+have() { command -v "$1" >/dev/null 2>&1; }
+
+usage() {
+cat <<EOF
+${B}fakecam $VERSION${N} — відео як віртуальна камера і мікрофон
+
+Використання:
+  fakecam <лінк|файл> [опції]
+  fakecam <лінк|файл> [бас] [підсилення] [навушники_%] [бас_навушників]   (скорочено)
+
+Опції:
+  -b, --bass N         бас у мікрофон, dB            (за замовч. $BASS)
+  -g, --gain N         підсилення звуку, 1 = без змін (за замовч. $GAIN)
+  -l, --local N        гучність у навушниках, %      (за замовч. $LOCAL_VOL)
+  -L, --local-bass N   бас у навушниках, dB          (за замовч. $LOCAL_BASS)
+      --no-local       не грати звук у навушники
+      --no-flip        не віддзеркалювати картинку
+  -r, --res WxH        роздільність камери           (за замовч. $RES)
+      --fps N          кадри за секунду              (за замовч. $FPS)
+      --refresh        перекачати відео, ігноруючи кеш
+      --doctor         перевірити систему і залежності
+      --setup          зробити камеру постійною (після перезавантаження)
+      --off            прибрати віртуальні камеру і мікрофон
+      --update         оновити fakecam до останньої версії
+  -v, --version        версія
+  -h, --help           ця довідка
+
+Приклад:
+  fakecam "https://vt.tiktok.com/ZSsonJTXX/" 10 8 30 10
+EOF
+}
+
+# ---------- допоміжне ----------
+is_num() { [[ "${1:-}" =~ ^[0-9]+([.][0-9]+)?$ ]]; }
+as_root() { if [ "$(id -u)" -eq 0 ]; then "$@"; else sudo "$@"; fi; }
+
+distro_hint() {
+  local ids
+  ids=$( ( . /etc/os-release 2>/dev/null; echo " ${ID:-} ${ID_LIKE:-} " ) )
+  case "$ids" in
+    *" arch "*|*" manjaro "*)
+      echo "sudo pacman -S ffmpeg libpulse yt-dlp v4l2loopback-dkms linux-headers" ;;
+    *" debian "*|*" ubuntu "*)
+      echo "sudo apt install ffmpeg pulseaudio-utils yt-dlp v4l2loopback-dkms" ;;
+    *" fedora "*|*" rhel "*)
+      echo "sudo dnf install ffmpeg pulseaudio-utils yt-dlp akmod-v4l2loopback   (потрібен RPM Fusion)" ;;
+    *" suse "*|*" opensuse "*)
+      echo "sudo zypper install ffmpeg pulseaudio-utils yt-dlp v4l2loopback-kmp-default" ;;
+    *)
+      echo "встанови пакети: ffmpeg, pactl+parec (pulseaudio-utils/libpulse), yt-dlp, v4l2loopback" ;;
+  esac
+}
+
+find_cam() {
+  local d
+  for d in /sys/class/video4linux/video*; do
+    [ -r "$d/name" ] || continue
+    if grep -qx "$CARD_LABEL" "$d/name" 2>/dev/null; then
+      echo "/dev/$(basename "$d")"
+      return 0
+    fi
+  done
+  return 1
+}
+
+pick_video_nr() {
+  local n
+  for n in 10 $(seq 20 63); do
+    [ -e "/dev/video$n" ] || { echo "$n"; return; }
+  done
+  echo 63
+}
+
+mic_exists() { pactl list short sources 2>/dev/null | awk '{print $2}' | grep -qx "$MIC_NAME"; }
+
+unload_mic() {
+  pactl list short modules 2>/dev/null \
+    | awk -v n="$MIC_NAME" '($2=="module-pipe-source" && index($0,n)) || index($0,"FakeSink"){print $1}' \
+    | xargs -r -n1 pactl unload-module 2>/dev/null
+}
+
+get_default() { # $1 = Sink|Source
+  pactl info 2>/dev/null | awk -F': ' -v k="Default $1" '$1==k{print $2; exit}'
+}
+
+# ---------- запуск / зупинка ----------
+stop_streams() {
+  local p
+  for p in ${PIDS[@]+"${PIDS[@]}"}; do kill "$p" 2>/dev/null; done
+  sleep 0.3
+  for p in ${PIDS[@]+"${PIDS[@]}"}; do kill -9 "$p" 2>/dev/null; wait "$p" 2>/dev/null; done
+  PIDS=()
+}
+
+stop_keepalive() {
+  [ -n "$KEEP_PID" ] && kill "$KEEP_PID" 2>/dev/null
+  KEEP_PID=""
+}
+
+cleanup() {
+  trap - EXIT INT TERM
+  printf '\n🛑 Зупиняю...\n'
+  stop_streams
+  stop_keepalive
+  [ -n "$PREV_SOURCE" ] && pactl set-default-source "$PREV_SOURCE" 2>/dev/null
+  [ "$TEMP_OWNED" = 1 ] && rm -f "$VIDEO"
+  [ -f "$PIDFILE" ] && [ "$(cat "$PIDFILE" 2>/dev/null)" = "$$" ] && rm -f "$PIDFILE"
+  ok "Готово. Камера й FakeMic лишились; прибрати: fakecam --off"
+  exit 0
+}
+
+do_off() {
+  if [ -f "$PIDFILE" ]; then
+    local op; op=$(cat "$PIDFILE" 2>/dev/null)
+    [ -n "$op" ] && kill "$op" 2>/dev/null && sleep 0.5
+  fi
+  pkill -f "parec.*$MIC_NAME" 2>/dev/null
+  have pactl && unload_mic
+  rm -f "$FIFO" "$PIDFILE"
+  if [ -n "$(find_cam)" ] || lsmod 2>/dev/null | grep -q '^v4l2loopback'; then
+    as_root modprobe -r v4l2loopback 2>/dev/null || warn "Камеру не вдалося вивантажити (її хтось використовує — закрий дзвінок/браузер)."
+  fi
+  ok "Віртуальні камера і мікрофон прибрані."
+}
+
+do_setup() {
+  have modprobe || die "modprobe не знайдено."
+  info "Роблю камеру постійною (потрібен sudo)..."
+  printf 'options v4l2loopback video_nr=10 exclusive_caps=1 card_label="%s" max_buffers=2\n' "$CARD_LABEL" \
+    | as_root tee /etc/modprobe.d/fakecam.conf >/dev/null || die "Не вдалося записати /etc/modprobe.d/fakecam.conf"
+  printf 'v4l2loopback\n' | as_root tee /etc/modules-load.d/fakecam.conf >/dev/null || die "Не вдалося записати /etc/modules-load.d/fakecam.conf"
+  as_root modprobe -r v4l2loopback 2>/dev/null
+  as_root modprobe v4l2loopback || die "Не вдалося завантажити v4l2loopback. Встанови: $(distro_hint)"
+  ok "Готово: камера \"$CARD_LABEL\" з'являтиметься автоматично після перезавантаження."
+}
+
+do_update() {
+  local self tmp
+  self=$(readlink -f "$0" 2>/dev/null || echo "$0")
+  tmp=$(mktemp) || die "mktemp не спрацював."
+  if have curl; then curl -fsSL "$RAW_URL" -o "$tmp" || { rm -f "$tmp"; die "Не вдалося завантажити оновлення."; }
+  elif have wget; then wget -qO "$tmp" "$RAW_URL" || { rm -f "$tmp"; die "Не вдалося завантажити оновлення."; }
+  else rm -f "$tmp"; die "Потрібен curl або wget."; fi
+  bash -n "$tmp" 2>/dev/null || { rm -f "$tmp"; die "Завантажений файл пошкоджений, оновлення скасовано."; }
+  new=$(awk -F'"' '/^VERSION=/{print $2; exit}' "$tmp")
+  cat "$tmp" > "$self" 2>/dev/null || { rm -f "$tmp"; die "Немає прав на запис у $self (спробуй з sudo)."; }
+  rm -f "$tmp"
+  ok "fakecam: $VERSION → ${new:-?}"
+}
+
+do_doctor() {
+  local bad=0 c
+  info "${B}fakecam $VERSION — перевірка системи${N}"
+  for c in ffmpeg ffprobe pactl parec; do
+    if have "$c"; then ok "$c"; else warn "немає: $c"; bad=1; fi
+  done
+  if have yt-dlp; then ok "yt-dlp ($(yt-dlp --version 2>/dev/null))"; else warn "немає yt-dlp (потрібен лише для лінків)"; fi
+  if have ffmpeg; then
+    ffmpeg -hide_banner -filters 2>/dev/null | grep -q asoftclip && ok "ffmpeg: фільтр asoftclip є" || { warn "ffmpeg занадто старий (треба 4.2+ з asoftclip)"; bad=1; }
+    ffmpeg -hide_banner -formats 2>/dev/null | grep -q ' v4l2' && ok "ffmpeg: вивід у v4l2 є" || { warn "ffmpeg без підтримки v4l2"; bad=1; }
+  fi
+  if have pactl && pactl info >/dev/null 2>&1; then
+    ok "звуковий сервер: $(pactl info | awk -F': ' '/Server Name/{print $2}')"
+    pactl list short modules | grep -q module-pipe-source || pactl load-module module-pipe-source source_name=fakecam_probe file="$RUN_DIR/fakecam-probe.fifo" format=s16le rate=48000 channels=2 >/tmp/fakecam-probe.id 2>/dev/null \
+      && { ok "module-pipe-source працює"; pactl unload-module "$(cat /tmp/fakecam-probe.id)" 2>/dev/null; rm -f /tmp/fakecam-probe.id "$RUN_DIR/fakecam-probe.fifo"; }
+  else
+    warn "звуковий сервер (PulseAudio/PipeWire) не відповідає"; bad=1
+  fi
+  if lsmod 2>/dev/null | grep -q '^v4l2loopback'; then ok "модуль v4l2loopback завантажено"
+  elif modinfo v4l2loopback >/dev/null 2>&1; then ok "модуль v4l2loopback встановлено (завантажиться автоматично)"
+  else warn "v4l2loopback не знайдено"; bad=1; fi
+  [ "$bad" = 1 ] && { info; info "Підказка: $(distro_hint)"; return 1; }
+  ok "Усе гаразд."
+}
+
+# ---------- аргументи ----------
+POS=()
+need_val() { [ -n "${2:-}" ] || die "Опція $1 потребує значення."; is_num "$2" || die "Опція $1 очікує число, а не \"$2\"."; }
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -h|--help) usage; exit 0 ;;
+    -v|--version) echo "fakecam $VERSION"; exit 0 ;;
+    --off) ACTION="off" ;;
+    --doctor) ACTION="doctor" ;;
+    --setup) ACTION="setup" ;;
+    --update) ACTION="update" ;;
+    --refresh) REFRESH=1 ;;
+    --no-local) LOCAL_VOL=0 ;;
+    --no-flip) FLIP=0 ;;
+    -b|--bass)       need_val "$1" "${2:-}"; BASS="$2"; shift ;;
+    -g|--gain)       need_val "$1" "${2:-}"; GAIN="$2"; shift ;;
+    -l|--local)      need_val "$1" "${2:-}"; LOCAL_VOL="$2"; shift ;;
+    -L|--local-bass) need_val "$1" "${2:-}"; LOCAL_BASS="$2"; shift ;;
+    --fps)           need_val "$1" "${2:-}"; FPS="$2"; shift ;;
+    -r|--res)        [[ "${2:-}" =~ ^[0-9]+x[0-9]+$ ]] || die "Роздільність у форматі 1280x720."; RES="$2"; shift ;;
+    --) shift; POS+=("$@"); break ;;
+    -*) die "Невідома опція: $1 (див. fakecam --help)" ;;
+    *) POS+=("$1") ;;
+  esac
+  shift
+done
+
+case "$ACTION" in
+  off)    do_off; exit 0 ;;
+  doctor) do_doctor; exit $? ;;
+  setup)  do_setup; exit 0 ;;
+  update) do_update; exit 0 ;;
+esac
+
+INPUT="${POS[0]:-}"
+[ -n "$INPUT" ] || { usage; exit 1; }
+# скорочений запис: fakecam лінк бас підсилення навушники бас_навушників
+for i in 1 2 3 4; do
+  v="${POS[$i]:-}"; [ -n "$v" ] || continue
+  is_num "$v" || die "Аргумент \"$v\" має бути числом."
+  case "$i" in 1) BASS="$v" ;; 2) GAIN="$v" ;; 3) LOCAL_VOL="$v" ;; 4) LOCAL_BASS="$v" ;; esac
+done
+
+# ---------- залежності ----------
+miss=()
+for c in ffmpeg ffprobe pactl parec; do have "$c" || miss+=("$c"); done
+if [ ${#miss[@]} -gt 0 ]; then
+  warn "Не знайдено: ${miss[*]}"
+  die "Встанови: $(distro_hint)"
+fi
+pactl info >/dev/null 2>&1 || die "Звуковий сервер не відповідає. Потрібен PulseAudio або PipeWire (pipewire-pulse)."
+
+# одна копія
+if [ -f "$PIDFILE" ] && op=$(cat "$PIDFILE" 2>/dev/null) && [ -n "$op" ] && kill -0 "$op" 2>/dev/null; then
+  die "fakecam вже запущений (PID $op). Закрий його або виконай: fakecam --off"
+fi
+echo $$ >"$PIDFILE"
+trap cleanup EXIT INT TERM
+
+# ---------- відео ----------
+if [[ "$INPUT" =~ ^https?:// ]]; then
+  have yt-dlp || die "Для лінків потрібен yt-dlp. $(distro_hint)"
+  key=$(printf '%s' "$INPUT" | sha1sum | cut -c1-12)
+  VIDEO="$CACHE_DIR/$key.mp4"
+  if [ "$REFRESH" = 1 ] || [ ! -s "$VIDEO" ]; then
+    info "📥 Завантажую відео..."
+    rm -f "$VIDEO"
+    done_dl=0
+    for try in 1 2 3; do
+      if yt-dlp --no-playlist --force-overwrites -f "best[format_id!*=download][ext=mp4]/best[ext=mp4]/best" -o "$VIDEO" "$INPUT"; then done_dl=1; break; fi
+      warn "Спроба $try/3 невдала."; sleep 2
+    done
+    if [ "$done_dl" != 1 ] || [ ! -s "$VIDEO" ]; then
+      warn "Підказки: yt-dlp -U   |   pip install -U \"yt-dlp[default,curl-cffi]\"   |   спробуй VPN"
+      die "Не вдалося скачати відео."
+    fi
+  else
+    info "📦 Беру з кешу (щоб перекачати: --refresh)"
+  fi
+else
+  VIDEO="$INPUT"
+  [ -f "$VIDEO" ] || die "Файл не знайдено: $VIDEO"
+fi
+
+ffprobe -v error -select_streams a -show_entries stream=index -of csv=p=0 "$VIDEO" 2>/dev/null | grep -q . && HAS_AUDIO=1
+
+# ---------- віртуальна камера ----------
+CAM=$(find_cam) || CAM=""
+if [ -z "$CAM" ]; then
+  if lsmod 2>/dev/null | grep -q '^v4l2loopback'; then
+    die "v4l2loopback уже завантажений без \"$CARD_LABEL\". Виконай: fakecam --off (або fakecam --setup)."
+  fi
+  nr=$(pick_video_nr)
+  as_root modprobe v4l2loopback video_nr="$nr" exclusive_caps=1 card_label="$CARD_LABEL" max_buffers=2 \
+    || die "Не вдалося завантажити v4l2loopback. Встанови: $(distro_hint)"
+  sleep 0.5
+  CAM=$(find_cam) || die "Камера \"$CARD_LABEL\" не з'явилась."
+fi
+ok "Камера: $CAM ($CARD_LABEL)"
+
+# ---------- віртуальний мікрофон (без вихідних пристроїв) ----------
+if ! { mic_exists && pactl list short modules | grep module-pipe-source | grep -q "$FIFO" && [ -p "$FIFO" ]; }; then
+  unload_mic
+  rm -f "$FIFO"
+  pactl load-module module-pipe-source source_name="$MIC_NAME" file="$FIFO" \
+    format=s16le rate=48000 channels=2 \
+    source_properties=device.description="$MIC_NAME" >/dev/null \
+    || die "Не вдалося створити $MIC_NAME (module-pipe-source)."
+  sleep 0.5
+fi
+pactl set-source-mute "$MIC_NAME" 0 2>/dev/null
+pactl set-source-volume "$MIC_NAME" 100% 2>/dev/null
+
+PREV_SOURCE=$(get_default Source)
+[ "$PREV_SOURCE" = "$MIC_NAME" ] && PREV_SOURCE=""
+pactl set-default-source "$MIC_NAME" 2>/dev/null
+
+# тримаємо мікрофон «живим», інакше FIFO перестає читатись і звук обривається
+parec --device="$MIC_NAME" --format=s16le --rate=48000 --channels=2 --latency-msec=100 >/dev/null 2>&1 &
+KEEP_PID=$!
+ok "Мікрофон: $MIC_NAME"
+
+SINK=$(get_default Sink); [ -n "$SINK" ] || SINK="default"
+LOCAL_F=$(awk "BEGIN{print $LOCAL_VOL/100}")
+
+# $1 бас dB, $2 підсилення, $3 фінальна гучність
+afx() {
+  echo "[0:a]aresample=48000,aformat=channel_layouts=stereo,bass=g=$1:f=100:w=0.7,volume=$2,asoftclip=type=hard,volume=$3[a]"
+}
+
+start_all() {
+  stop_streams
+  : >"$LOG"; DEAD_WARNED=0
+  local W=${RES%x*} H=${RES#*x} vf
+  vf="scale=${W}:${H}:force_original_aspect_ratio=decrease,pad=${W}:${H}:(ow-iw)/2:(oh-ih)/2,fps=${FPS},format=yuv420p"
+  [ "$FLIP" = 1 ] && vf="hflip,$vf"
+  local base=(ffmpeg -y -nostdin -loglevel warning -re -stream_loop -1 -i "$VIDEO")
+
+  "${base[@]}" -an -vf "$vf" -f v4l2 "$CAM" >>"$LOG" 2>&1 &
+  PIDS+=($!)
+
+  if [ "$HAS_AUDIO" = 1 ]; then
+    "${base[@]}" -vn -filter_complex "$(afx "$BASS" "$GAIN" 1)" -map "[a]" \
+      -f s16le -ar 48000 -ac 2 "$FIFO" >>"$LOG" 2>&1 &
+    PIDS+=($!)
+    if [ "$LOCAL_VOL" != "0" ]; then
+      "${base[@]}" -vn -filter_complex "$(afx "$LOCAL_BASS" "$GAIN" "$LOCAL_F")" -map "[a]" \
+        -f pulse -stream_name "fakecam-monitor" "$SINK" >>"$LOG" 2>&1 &
+      PIDS+=($!)
+    fi
+  else
+    warn "У відео немає звуку — іде тільки картинка."
+  fi
+
+  sleep 1.5
+  check_alive || { warn "Один з процесів ffmpeg впав. Лог ($LOG):"; tail -n 12 "$LOG" >&2; return 1; }
+  return 0
+}
+
+check_alive() {
+  local p
+  for p in ${PIDS[@]+"${PIDS[@]}"}; do kill -0 "$p" 2>/dev/null || return 1; done
+  return 0
+}
+
+info "▶ Ефір: бас +${BASS}dB, підсилення x${GAIN} | навушники ${LOCAL_VOL}% (бас +${LOCAL_BASS}dB)"
+info "  У дзвінку обери камеру \"$CARD_LABEL\" і мікрофон \"$MIC_NAME\"."
+start_all
+
+if [ ! -t 0 ]; then
+  wait ${PIDS[@]+"${PIDS[@]}"}
+  exit 0
+fi
+
+while true; do
+  printf '\r\033[K[r] з початку   [q] вихід  > '
+  read -rsn1 -t 3 key; rc=$?
+  if [ "$rc" -eq 0 ]; then
+    case "$key" in
+      r|R|1) echo; start_all && ok "Перезапущено." ;;
+      q|Q|0) echo; exit 0 ;;
+    esac
+  elif [ "$rc" -le 128 ]; then
+    break
+  fi
+  if [ "$DEAD_WARNED" = 0 ] && ! check_alive; then
+    DEAD_WARNED=1
+    echo; warn "Потік зупинився. Лог ($LOG):"; tail -n 8 "$LOG" >&2
+  fi
+done
