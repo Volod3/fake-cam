@@ -152,45 +152,6 @@ fakecam "https://..." --no-local             # без звуку в навушн
 - Мікрофон за замовчуванням на час роботи стає FakeMic і повертається назад при виході.
 - Скачані відео кешуються в `~/.cache/fakecam`, повторний запуск миттєвий.
 
-## 🩺 Проблеми
-
-<details>
-<summary>Камера не з'являється в застосунку</summary>
-
-Закрий і відкрий застосунок після запуску `fakecam`. Для Flatpak/Snap може знадобитися дозвіл на доступ до `/dev/video*`.
-</details>
-
-<details>
-<summary><code>v4l2loopback</code> не знайдено або не завантажується</summary>
-
-Встанови пакет із розділу «Залежності». Після оновлення ядра без DKMS модуль треба перезібрати. Якщо він уже завантажений з іншими параметрами, виконай `fakecam --off`.
-</details>
-
-<details>
-<summary>Звук хрипить</summary>
-
-Зменш `--gain` до `2-4`. Це зрізання, воно так і працює.
-</details>
-
-<details>
-<summary>Звук обривається через секунду</summary>
-
-Виконай `fakecam --doctor`. Мікрофон без читача засинає, цьому запобігає `parec`.
-</details>
-
-<details>
-<summary>TikTok: SSL error / Unable to download</summary>
-
-```bash
-yt-dlp -U
-pip install -U "yt-dlp[default,curl-cffi]"
-```
-
-Можна також спробувати VPN. Вже скачане відео береться з кешу.
-</details>
-
-Лог: `~/.cache/fakecam/fakecam.log`
-
 ## 📋 Сумісність
 
 Linux із PulseAudio або PipeWire (`pipewire-pulse`) і модулем `v4l2loopback`. macOS, Windows і чистий ALSA не підтримуються.
